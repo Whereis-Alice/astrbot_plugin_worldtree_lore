@@ -207,6 +207,61 @@ class LibraryTests(unittest.TestCase):
             self.library.paged_entries(sort="随便排")
         self.assertIn("排序", str(caught.exception))
 
+    def test_default_page_sort_is_template_but_runtime_order_stays_priority(self) -> None:
+        self.library.create({"template": "common", "name": "常规", "content": "x", "priority": 50})
+        self.library.create({"template": "resident", "name": "常驻", "content": "x", "priority": 10})
+        result = self.library.paged_entries()
+        self.assertEqual(result["pagination"]["sort"], "template")
+        self.assertEqual([entry["name"] for entry in result["entries"]], ["常规", "常驻"])
+        self.assertEqual([entry.name for entry in self.library.list_entries()], ["常驻", "常规"])
+
+    def _seed_template_counts(self, counts: dict[str, int]) -> None:
+        for template, count in counts.items():
+            for index in range(count):
+                self.library.create({"template": template, "name": f"{template}-{index:03}", "content": "x"})
+
+    def test_small_template_group_is_not_split_at_page_boundary(self) -> None:
+        self._seed_template_counts({"character": 6, "common": 8, "resident": 10, "chance": 3, "schedule": 2, "group": 2, "user": 2})
+        first = self.library.paged_entries(page_size=30)
+        second = self.library.paged_entries(page=2, page_size=30)
+        self.assertEqual(len(first["entries"]), 29)
+        self.assertEqual(len(second["entries"]), 4)
+        self.assertEqual(first["pagination"]["total_pages"], 2)
+        self.assertNotIn("group", [entry["template"] for entry in first["entries"]])
+        self.assertEqual(sum(entry["template"] == "group" for entry in second["entries"]), 2)
+        self.assertEqual(second["pagination"]["group_totals"]["tpl:group"], 2)
+        all_ids = [entry["id"] for entry in first["entries"] + second["entries"]]
+        self.assertEqual(len(all_ids), len(set(all_ids)))
+        self.assertEqual(len(all_ids), 33)
+
+    def test_large_template_group_is_split_without_exceeding_cap(self) -> None:
+        self._seed_template_counts({"character": 19, "common": 43, "group": 2})
+        first = self.library.paged_entries(page_size=20)
+        self.assertEqual(first["pagination"]["total_pages"], 4)
+        all_ids = []
+        for page in range(1, 5):
+            result = self.library.paged_entries(page=page, page_size=20)
+            self.assertLessEqual(len(result["entries"]), 20)
+            self.assertEqual(result["pagination"]["group_totals"]["tpl:common"], 43)
+            all_ids.extend(entry["id"] for entry in result["entries"])
+        self.assertEqual(len(all_ids), 64)
+        self.assertEqual(len(set(all_ids)), 64)
+        last = self.library.paged_entries(page=999, page_size=20)
+        self.assertEqual(last["pagination"]["page"], 4)
+        filtered = self.library.paged_entries(template="group", page_size=20)
+        self.assertEqual(filtered["pagination"]["group_totals"], {"tpl:group": 2})
+        self.assertEqual(len(filtered["entries"]), 2)
+
+    def test_empty_template_page_and_non_template_paging(self) -> None:
+        empty = self.library.paged_entries(page=999)
+        self.assertEqual(empty["entries"], [])
+        self.assertEqual(empty["pagination"]["page"], 1)
+        self._seed_template_counts({"common": 29, "group": 2, "user": 2})
+        result = self.library.paged_entries(sort="priority", page_size=30)
+        self.assertEqual(len(result["entries"]), 30)
+        self.assertEqual(result["pagination"]["total_pages"], 2)
+        self.assertEqual(result["pagination"]["group_totals"], {})
+
     def test_status_and_template_filters_narrow_the_listing(self) -> None:
         self.library.create(
             {"name": "群规", "content": "x", "keywords": [], "scope": ["group:1"], "template": "group"}

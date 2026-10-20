@@ -135,7 +135,7 @@ class WebUiContractTests(unittest.TestCase):
         self.assertIn(".theme-switch {", styles)
         self.assertIn("@keyframes glimmer", styles)
 
-    def test_editor_explains_what_each_template_preset_did(self) -> None:
+    def test_editor_has_template_specific_fields_and_guidance(self) -> None:
         markup = (ROOT / "pages" / "worldtree" / "index.html").read_text(
             encoding="utf-8"
         )
@@ -144,8 +144,8 @@ class WebUiContractTests(unittest.TestCase):
             encoding="utf-8"
         )
 
-        # Templates only seed fields, so the editor keeps every control visible
-        # and explains the preset instead of hiding the trigger section.
+        # Primary controls differ by template. Combined behaviour is opt-in,
+        # and existing custom values remain visible as an explicit warning.
         self.assertIn('id="templateHint"', markup)
         self.assertIn('id="triggerNote"', markup)
         self.assertIn('id="keywordWarning"', markup)
@@ -155,11 +155,26 @@ class WebUiContractTests(unittest.TestCase):
             self.assertIn(f"  {key}: {{", script)
         self.assertIn("DEFAULT_TRIGGER_NOTE", script)
         self.assertIn("function updateEditorGuidance()", script)
+        self.assertIn("function updateEditorLayout()", script)
+        self.assertIn('id="advancedSettings"', markup)
+        self.assertIn('id="advancedFields"', markup)
+        self.assertIn("layout.custom.length", script)
+        for field in ("keywords", "keyword_mode", "probability", "cron", "duration", "times"):
+            self.assertIn(f'data-field="{field}"', markup)
         self.assertIn("function updateKeywordWarning()", script)
         self.assertIn("REGEX_LOOKALIKE", script)
         self.assertIn('confirmLabel: "套用默认值"', script)
         self.assertIn(".field-note {", styles)
         self.assertIn("small.field-warning {", styles)
+
+    def test_page_defaults_do_not_change_runtime_injection_order(self) -> None:
+        script = (ROOT / "pages/worldtree/app.js").read_text(encoding="utf-8")
+        policy = (ROOT / "pages/worldtree/editor-policy.js").read_text(encoding="utf-8")
+        self.assertIn('DEFAULT_PAGE_SORT = "template"', policy)
+        self.assertIn('parseBranchPreferences(readPref("branches.v1", null))', script)
+        self.assertIn('writePref("branches.v1", serialiseBranchPreferences', script)
+        self.assertNotIn("state.collapsed.clear()", script)
+        self.assertIn("state.pagination.group_totals", script)
 
     def test_confirm_dialog_separates_deletions_from_routine_changes(self) -> None:
         markup = (ROOT / "pages" / "worldtree" / "index.html").read_text(

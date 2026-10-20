@@ -1526,6 +1526,8 @@ textarea {
 }
 
 .branch-count {
+  flex: 0 0 auto;
+  white-space: nowrap;
   min-width: 24px;
   padding: 1px 8px;
   border-radius: 999px;
@@ -2038,8 +2040,7 @@ textarea {
   font-size: .72rem;
 }
 
-/* contextual guidance for the template presets: templates only seed fields, so
-   the form explains what each preset already did instead of hiding controls */
+/* Template-specific guidance and opt-in combined behaviour. */
 .field-note {
   display: flex;
   flex-wrap: wrap;
@@ -2057,6 +2058,33 @@ textarea {
 
 .field-note:empty { display: none; }
 .field-note .text-button { font-size: .72rem; }
+
+.editor-details { padding-top: 12px; }
+.editor-details > summary {
+  cursor: pointer;
+  color: var(--ink);
+  font-size: .8rem;
+  font-weight: 700;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.editor-details > summary:focus-visible {
+  outline: 2px solid var(--forest-400);
+  outline-offset: 5px;
+  border-radius: 4px;
+}
+.editor-details.has-custom {
+  border-color: color-mix(in srgb, var(--warning) 55%, var(--line));
+}
+.editor-details.has-custom > summary {
+  color: color-mix(in srgb, var(--warning) 70%, var(--ink));
+}
+.form-grid label.is-custom > span::after {
+  content: " · 自定义";
+  color: var(--muted);
+  font-size: .65rem;
+  font-weight: 500;
+}
 
 .form-grid small.field-warning {
   margin-top: 6px;

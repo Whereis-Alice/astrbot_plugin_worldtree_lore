@@ -1,3 +1,9 @@
+import {
+  DEFAULT_PAGE_SORT, FIELD_DEFAULTS, editorLayout, scopeIssue,
+  parseBranchPreferences, serialiseBranchPreferences, isBranchCollapsed,
+  setBranchCollapsed, setAllBranchesCollapsed,
+} from "./editor-policy.js";
+
 const bridge = window.AstrBotPluginPage;
 
 const $ = (selector) => document.querySelector(selector);
@@ -68,6 +74,19 @@ const refs = {
   modernKeywords: $("#modernKeywordsButton"),
   templateHint: $("#templateHint"),
   triggerNote: $("#triggerNote"),
+  triggerTitle: $("#triggerTitle"),
+  keywordLabel: $("#keywordLabel"),
+  advancedSettings: $("#advancedSettings"),
+  advancedSummary: $("#advancedSummary"),
+  advancedNote: $("#advancedNote"),
+  advancedFields: $("#advancedFields"),
+  scopeLabel: $("#scopeLabel"),
+  scopeNote: $("#scopeNote"),
+  scopeWarning: $("#scopeWarning"),
+  reachTitle: $("#reachTitle"),
+  modelSettings: $("#modelSettings"),
+  modelSummary: $("#modelSummary"),
+  contentLabel: $("#contentLabel"),
   applyTemplateDefaults: $("#applyTemplateDefaultsButton"),
   cron: $("#cronInput"),
   scope: $("#scopeInput"),
@@ -100,7 +119,7 @@ const PREF_PREFIX = "worldtree.";
 /* "auto" mirrors the AstrBot WebUI; the other three are set here and remembered
    locally, so the console can stay dark while AstrBot itself is light. */
 const THEME_MODES = ["auto", "light", "dark", "nightglow"];
-const DEFAULT_SORT = "priority";
+const DEFAULT_SORT = DEFAULT_PAGE_SORT;
 /* Mirrors CHARACTER_TEMPLATE in worldtree/models.py: the one template whose
    empty-keyword case needs its own explanation in the editor. */
 const CHARACTER_TEMPLATE = "character";
@@ -153,7 +172,7 @@ const state = {
   groups: [],
   stats: {},
   selected: new Set(),
-  collapsed: new Set(),
+  branches: parseBranchPreferences(null),
   expanded: new Set(),
   contentCache: new Map(),
   editingId: null,
@@ -163,6 +182,7 @@ const state = {
   density: "cosy",
   themeMode: "auto",
   hostIsDark: false,
+  fieldHomes: new Map(),
   filters: {
     q: "",
     status: "all",
@@ -575,7 +595,13 @@ function cardFor(entry) {
   const meta = create("div", "entry-meta");
   meta.append(badge(`优先级 ${entry.priority}`, "trigger-pill"));
   const keywordCount = (entry.keywords || []).length;
-  if (keywordCount) meta.append(badge(`${keywordCount} 个关键词`, "trigger-pill"));
+  const anyMessage = keywordCount === 1 && (
+    (entry.keyword_mode === "legacy_regex" && entry.keywords[0] === ".*") ||
+    (entry.keyword_mode !== "legacy_regex" && entry.keywords[0] === "re:.*")
+  );
+  if (anyMessage) meta.append(badge(entry.template === "chance" ? "任意消息抽取" : "任意消息激活", "trigger-pill"));
+  else if (keywordCount) meta.append(badge(`${keywordCount} 个关键词`, "trigger-pill"));
+  else if (!entry.cron) meta.append(badge("仅手动激活", "trigger-pill"));
   // Surfaced so an imported library can be audited without opening every entry.
   if (entry.keyword_mode === "legacy_regex") {
     const pill = badge("旧世界书正则", "legacy-pill");
@@ -587,6 +613,12 @@ function cardFor(entry) {
     meta.append(badge(`概率 ${Math.round(entry.probability * 100)}%`, "trigger-pill"));
   }
   if ((entry.scope || []).length) meta.append(badge("范围限定", "trigger-pill"));
+  const missingScope = scopeIssue(entry.template, entry.scope || []);
+  if (missingScope) {
+    const pill = badge("未设置目标范围", "legacy-pill");
+    pill.title = missingScope;
+    meta.append(pill);
+  }
   // A model or provider override changes which brain answers, and that is
   // invisible in the entry text, so it is worth a pill of its own.
   if (entry.model) meta.append(badge(`模型 ${entry.model}`, "override-pill"));
@@ -640,16 +672,20 @@ function branchFor(group) {
   const section = create("section", "branch");
   section.dataset.key = group.key;
   if (group.template) section.dataset.template = group.template;
-  const collapsed = state.collapsed.has(group.key);
+  const collapsed = isBranchCollapsed(state.branches, group.key);
   if (collapsed) section.classList.add("collapsed");
 
   const head = create("button", "branch-head");
   head.type = "button";
   head.setAttribute("aria-expanded", String(!collapsed));
+  const total = state.pagination.group_totals?.[group.key] ?? group.entries.length;
+  const count = create("span", "branch-count", total > group.entries.length
+    ? `本页 ${group.entries.length} / 共 ${total}` : String(total));
+  if (total > group.entries.length) count.title = "此类型超过每页上限，已分段展示；总数按当前筛选结果统计";
   head.append(
     create("span", "branch-node"),
     create("span", "branch-label", group.label),
-    create("span", "branch-count", String(group.entries.length)),
+    count,
     create("span", "branch-chevron", "▾"),
   );
 
@@ -662,8 +698,8 @@ function branchFor(group) {
     const nowCollapsed = !section.classList.contains("collapsed");
     section.classList.toggle("collapsed", nowCollapsed);
     head.setAttribute("aria-expanded", String(!nowCollapsed));
-    if (nowCollapsed) state.collapsed.add(group.key);
-    else state.collapsed.delete(group.key);
+    setBranchCollapsed(state.branches, group.key, nowCollapsed);
+    persistBranches();
     updateCollapseAllButton();
   });
 
@@ -690,6 +726,7 @@ function renderEntries() {
   // when paginated, say where we are so the page buttons are not the only clue
   const totalPages = state.pagination.total_pages || 1;
   if (totalPages > 1) captions.push(`第 ${state.pagination.page || 1} / ${totalPages} 页`);
+  if (state.filters.sort === "template") captions.push("同类型尽量整组展示");
   refs.resultCaption.textContent = captions.join(" · ");
 
   renderActiveFilters();
@@ -867,7 +904,7 @@ function updateBulkValueState() {
 
 function updateCollapseAllButton() {
   const keys = state.groups.map((group) => group.key);
-  const allCollapsed = keys.length > 0 && keys.every((key) => state.collapsed.has(key));
+  const allCollapsed = keys.length > 0 && keys.every((key) => isBranchCollapsed(state.branches, key));
   refs.collapseAll.disabled = keys.length === 0;
   refs.collapseAll.textContent = allCollapsed ? "展开全部" : "收起全部";
   refs.collapseAll.setAttribute("aria-pressed", String(allCollapsed));
@@ -876,10 +913,14 @@ function updateCollapseAllButton() {
 function toggleAllBranches() {
   const keys = state.groups.map((group) => group.key);
   if (!keys.length) return;
-  const allCollapsed = keys.every((key) => state.collapsed.has(key));
-  if (allCollapsed) state.collapsed.clear();
-  else for (const key of keys) state.collapsed.add(key);
+  const allCollapsed = keys.every((key) => isBranchCollapsed(state.branches, key));
+  setAllBranchesCollapsed(state.branches, !allCollapsed);
+  persistBranches();
   renderEntries();
+}
+
+function persistBranches() {
+  writePref("branches.v1", serialiseBranchPreferences(state.branches));
 }
 
 function applyDensity() {
@@ -909,6 +950,7 @@ async function loadEntries({ announce = false } = {}) {
     state.revision = result.revision;
     state.entries = result.entries || [];
     state.pagination = result.pagination || state.pagination;
+    state.filters.page = state.pagination.page;
     state.templates = result.templates || state.templates;
     if (result.pagination?.sort) {
       state.filters.sort = result.pagination.sort;
@@ -952,7 +994,7 @@ function openDrawer() {
   refs.drawer.setAttribute("aria-hidden", "false");
   refs.appShell.inert = true;
   document.body.style.overflow = "hidden";
-  window.setTimeout(() => refs.name.focus(), 180);
+  window.setTimeout(() => refs.name.focus({ preventScroll: true }), 180);
 }
 
 function closeEditor() {
@@ -995,8 +1037,11 @@ function setFormValues(entry) {
   refs.model.value = entry.model || "";
   refs.provider.value = entry.provider || "";
   refs.content.value = entry.content || "";
+  refs.advancedSettings.open = false;
+  refs.modelSettings.open = entry.template === CHARACTER_TEMPLATE || Boolean(entry.model || entry.provider);
   updateEditorGuidance();
   updateKeywordWarning();
+  refs.entryForm.querySelector(".form-body").scrollTop = 0;
 }
 
 function newEntry() {
@@ -1040,39 +1085,38 @@ async function openEditor(entryId) {
   }
 }
 
-// Templates are presets plus a classification tag, not separate engines: every
-// entry shares the same fields, so instead of hiding controls we explain what a
-// preset already did. Keys mirror ENTRY_TEMPLATES in worldtree/models.py.
+// Only the fields used by each preset stay in the main form. Optional combined
+// behaviour lives in advanced settings; imported values are never discarded.
 const TEMPLATE_NOTES = {
   character: {
     template:
-      "角色条目：优先级 5（压过普通设定），命中后生效 1800 秒、不限次数，单独包裹后注入系统提示，用来决定“机器人是谁”。",
+      "角色条目：定义机器人是谁、如何说话。填写唤醒词后生效，默认持续 30 分钟、不限次数；同一会话默认只保留一个角色。",
     trigger:
       "填角色名、称呼或口头禅等唤醒词；留空则只能用「世界树 固定 <名称>」手动挂上。默认同一会话只保留一个生效中的角色条目。",
   },
   common: {
-    template: "常规条目：优先级 50，命中后生效 180 秒、最多 5 次，靠关键词触发。",
+    template: "常规条目：聊到关键词时补充背景设定，默认持续 180 秒或最多注入 5 次，任一限制先到即结束。",
     trigger: "一行一个关键词。普通文本按字面量匹配，正则要显式写成 re:<表达式>。",
   },
   resident: {
-    template: "常驻条目：预设关键词 re:.*（命中任意消息）+ 生效时长 0（不过期）+ 次数 0（不限），常驻效果就是这样拼出来的。",
-    trigger: "常驻正是靠这里的 re:.* 实现的——清空关键词后条目就再也不会触发。想收窄范围可改成具体词，或配合下方「适用范围」。",
+    template: "常驻条目：在适用范围内每轮生效，不必填写触发词；默认不限时长和次数。",
+    trigger: "系统已预设匹配任意消息；通常只需填写正文与适用范围。",
   },
   chance: {
-    template: "随机条目：同样用 re:.* 命中任意消息，再由 5% 的生效概率决定这次是否真的注入。",
-    trigger: "关键词决定“什么时候有机会”，生效概率决定“这次算不算数”，最终触发率是两者相乘。",
+    template: "随机条目：在适用范围内按概率激活，适合彩蛋或偶发设定。默认概率 5%、最多注入 1 次。",
+    trigger: "默认任意消息都可参与抽取；需要先命中某个词再抽取时，在「高级自定义」设置关键词。",
   },
   schedule: {
-    template: "日程条目：关键词留空，Cron 预设每天 0 点，靠时间而不是聊天内容触发。",
-    trigger: "Cron 是这类条目的主触发器；关键词留空即纯定时，补上关键词后还能被聊到时唤醒。",
+    template: "日程条目：按 Cron 计划激活，默认每天 0 点；到点后等待下一次模型请求，不会主动发送消息。",
+    trigger: "只需填写五段式 Cron。使用 AstrBot 所在环境的时区；默认持续一天、不限次数。",
   },
   group: {
-    template: "群聊限定条目：预设 re:.* 常驻，还要在「适用范围」里填 group:<群 ID> 才真正限定群。",
-    trigger: "这里只管“何时触发”，限定哪个群要在下方「适用范围」里写 group:<群 ID>，两个条件都满足才会注入。",
+    template: "群聊限定条目：在指定群内常驻生效。必须填写目标群，不能只选模板就留空范围。",
+    trigger: "目标群内的任意消息均可激活，无需额外触发词。",
   },
   user: {
-    template: "用户限定条目：预设 re:.* 常驻，还要在「适用范围」里填 user:<用户 ID> 才真正限定人。",
-    trigger: "这里只管“何时触发”，限定对谁生效要在下方「适用范围」里写 user:<用户 ID>，两个条件都满足才会注入。",
+    template: "用户限定条目：对指定用户常驻生效，私聊和群聊均可匹配；必须填写目标用户。",
+    trigger: "目标用户的任意消息均可激活，无需额外触发词。",
   },
 };
 const DEFAULT_TRIGGER_NOTE = "关键词命中或 Cron 到点，任意一个满足即触发；两者都留空的条目永远不会注入。";
@@ -1097,7 +1141,10 @@ function applyTemplateDefaults() {
 // rewrite the trigger fields. While editing we never silently overwrite what is
 // already written; the explicit "apply defaults" button does that instead.
 function applySelectedTemplate() {
+  setFormError();
   if (!state.editingId) applyTemplateDefaults();
+  refs.advancedSettings.open = false;
+  refs.modelSettings.open = refs.template.value === CHARACTER_TEMPLATE || Boolean(refs.model.value || refs.provider.value);
   updateEditorGuidance();
   updateKeywordWarning();
 }
@@ -1107,14 +1154,14 @@ async function applyTemplateDefaultsFromButton() {
   if (!template) return;
   const confirmed = await requestConfirmation({
     title: "套用模板默认值",
-    message: `将用「${template.label}」的预设覆盖触发方式、优先级、生效时长与次数。`,
-    hint: "名称、注入内容、文件夹、标签与适用范围不受影响。",
+    message: `将用「${template.label}」的预设覆盖触发方式、概率、优先级、启用状态、生效时长与次数。`,
+    hint: "名称、注入内容、文件夹、标签、适用范围与模型覆盖不受影响。",
     confirmLabel: "套用默认值",
     tone: "graft",
   });
   if (!confirmed) return;
   applyTemplateDefaults();
-  updateKeywordWarning();
+  updateEditorGuidance();
   showToast(`已套用「${template.label}」默认值`, "success");
 }
 
@@ -1123,10 +1170,78 @@ function updateEditorGuidance() {
   const editing = Boolean(state.editingId);
   const lines = [];
   if (note?.template) lines.push(note.template);
-  if (editing) lines.push("切换模板只改变分类，不会覆盖已填字段。");
+  if (editing) lines.push("切换模板不会覆盖已有数值；改为角色模板还会改变正文的注入方式。");
   refs.templateHint.textContent = lines.join(" ");
   refs.applyTemplateDefaults.hidden = !editing;
   refs.triggerNote.textContent = note?.trigger || DEFAULT_TRIGGER_NOTE;
+  updateEditorLayout();
+  updateKeywordWarning();
+}
+
+function editorValues() {
+  return {
+    keywords: splitList(refs.keywords.value), keyword_mode: refs.keywordMode.value,
+    probability: Number(refs.probability.value), duration: Number(refs.duration.value),
+    times: Number(refs.times.value), cron: refs.cron.value.trim(),
+  };
+}
+
+function updateScopeGuidance() {
+  const key = refs.template.value;
+  const issue = scopeIssue(key, splitList(refs.scope.value));
+  refs.scopeWarning.hidden = !issue;
+  refs.scopeWarning.textContent = issue;
+  refs.scope.setAttribute("aria-invalid", String(Boolean(issue)));
+}
+
+function updateEditorLayout() {
+  const key = refs.template.value;
+  const layout = editorLayout(key, editorValues(), templateFor(key)?.defaults);
+  for (const field of Object.keys(FIELD_DEFAULTS)) {
+    if (!state.fieldHomes.has(field)) {
+      const element = refs.entryForm.querySelector(`[data-field="${field}"]`);
+      const anchor = document.createComment(`field:${field}`);
+      element.before(anchor);
+      state.fieldHomes.set(field, { element, anchor });
+    }
+    const { element, anchor } = state.fieldHomes.get(field);
+    // Do not detach a focused control on every keystroke.
+    if (layout.primary.has(field)) {
+      if (anchor.nextSibling !== element) anchor.after(element);
+    } else if (element.parentNode !== refs.advancedFields) refs.advancedFields.append(element);
+  }
+  refs.entryForm.querySelector('[data-section="trigger"]').hidden =
+    !["keywords", "keyword_mode", "probability", "cron"].some((field) => layout.primary.has(field));
+  const hasLifetime = layout.primary.has("duration") || layout.primary.has("times");
+  refs.reachTitle.textContent = hasLifetime ? "生效范围与时长" : "适用范围";
+  refs.triggerTitle.textContent = key === CHARACTER_TEMPLATE ? "角色唤醒"
+    : key === "schedule" ? "日程计划" : key === "chance" ? "随机触发" : "关键词触发";
+  refs.keywordLabel.textContent = key === CHARACTER_TEMPLATE ? "角色唤醒词" : "关键词 / 触发器";
+  refs.advancedSettings.hidden = !layout.advanced.length;
+  refs.advancedSummary.textContent = layout.custom.length
+    ? `高级自定义 · ${layout.custom.length} 项非默认配置仍在生效`
+    : "高级自定义（可选）";
+  refs.advancedSettings.classList.toggle("has-custom", layout.custom.length > 0);
+  refs.advancedNote.textContent = layout.custom.length
+    ? "此条目使用了模板常用项以外的自定义配置。下方数值仍参与判定，保存不会清除；若想恢复标准行为，可点「套用该模板默认值」。"
+    : "下方不是此模板的常用项，通常无需修改。仅在需要关键词、概率或日程组合触发等特殊行为时调整。关键词与 Cron 是「或」的关系，不是同时满足。";
+  for (const [field, { element }] of state.fieldHomes) {
+    element.classList.toggle("is-custom", layout.custom.includes(field));
+  }
+  const scoped = key === "group" || key === "user";
+  refs.scopeLabel.textContent = key === "group" ? "目标群聊（必填）"
+    : key === "user" ? "目标用户（必填）" : "适用范围（可选）";
+  refs.scope.placeholder = key === "group" ? "每行一个，例如：group:123456789"
+    : key === "user" ? "每行一个，例如：user:123456789"
+    : "每行一个：admin、user:<用户 ID>、group:<群 ID> 或 session:<UMO>。留空不限。";
+  refs.scopeNote.textContent = scoped
+    ? "填写真实平台 ID，可填多行。多个范围是「满足任意一个」；混填其它范围会扩大生效对象。用户限定不等于仅私聊。"
+    : "留空表示不限。多个范围是「满足任意一个」，不是交集；限制单独会话可用 session:<UMO>。";
+  refs.scope.required = scoped;
+  refs.modelSummary.textContent = refs.model.value.trim() || refs.provider.value.trim()
+    ? "模型覆盖 · 已设置" : "模型覆盖（可选）";
+  refs.contentLabel.textContent = key === CHARACTER_TEMPLATE ? "角色设定" : "正文";
+  updateScopeGuidance();
 }
 
 // `.*` or `*` only behaves as a regex when it carries the `re:` prefix (or when
@@ -1137,6 +1252,8 @@ function updateKeywordWarning() {
   // Legacy entries are the only place bare patterns still work, so say so and
   // offer the one-click rewrite that makes the entry mode-independent.
   refs.keywordLegacyHint.hidden = !legacy;
+  // The helper travels with the keyword fields, including in advanced mode.
+  state.fieldHomes.get("keyword_mode")?.element.after(refs.keywordLegacyHint);
   const lines = refs.keywords.value
     .split("\n")
     .map((line) => line.trim())
@@ -1179,7 +1296,7 @@ async function modernisePendingKeywords() {
   if (!confirmed) return;
   refs.keywords.value = lines.map((line) => `re:${line}`).join("\n");
   refs.keywordMode.value = "modern";
-  updateKeywordWarning();
+  updateEditorGuidance();
   showToast("已改写为 re: 形式，记得保存", "success");
 }
 
@@ -1210,6 +1327,12 @@ function formPayload() {
   const content = refs.content.value;
   if (!name) throw new Error("请填写条目名称");
   if (!content.trim()) throw new Error("请填写注入内容");
+  const scope = splitList(refs.scope.value);
+  const issue = scopeIssue(refs.template.value, scope);
+  if (issue) {
+    refs.scope.focus();
+    throw new Error(issue);
+  }
   return {
     template: refs.template.value,
     enabled: refs.enabled.checked,
@@ -1225,7 +1348,7 @@ function formPayload() {
     cron: refs.cron.value.trim(),
     model: refs.model.value.trim(),
     provider: refs.provider.value.trim(),
-    scope: splitList(refs.scope.value),
+    scope,
     content,
   };
 }
@@ -1494,7 +1617,7 @@ async function exportEntries(format, button, ids = []) {
 
 /* --------------------------------------------------------------- filters */
 
-function updateFilters({ resetPage = true, resetGroups = false } = {}) {
+function updateFilters({ resetPage = true } = {}) {
   state.filters.q = refs.search.value.trim();
   state.filters.status = refs.status.value;
   state.filters.template = refs.templateFilter.value;
@@ -1503,7 +1626,6 @@ function updateFilters({ resetPage = true, resetGroups = false } = {}) {
   state.filters.sort = refs.sort.value;
   state.filters.page_size = Number(refs.pageSize.value);
   if (resetPage) state.filters.page = 1;
-  if (resetGroups) state.collapsed.clear();
   state.selected.clear();
   loadEntries();
 }
@@ -1535,7 +1657,7 @@ function bindEvents() {
     refs.templateFilter.value = "";
     refs.folder.value = "";
     refs.tag.value = "";
-    updateFilters({ resetGroups: true });
+    updateFilters();
   });
   refs.search.addEventListener("input", () => {
     window.clearTimeout(searchTimer);
@@ -1546,7 +1668,7 @@ function bindEvents() {
   }
   refs.sort.addEventListener("change", () => {
     writePref("sort", refs.sort.value);
-    updateFilters({ resetGroups: true });
+    updateFilters();
   });
   refs.pageSize.addEventListener("change", () => {
     writePref("pageSize", refs.pageSize.value);
@@ -1575,8 +1697,14 @@ function bindEvents() {
   });
   refs.template.addEventListener("change", applySelectedTemplate);
   refs.applyTemplateDefaults.addEventListener("click", applyTemplateDefaultsFromButton);
-  refs.keywords.addEventListener("input", updateKeywordWarning);
-  refs.keywordMode.addEventListener("change", updateKeywordWarning);
+  for (const field of [refs.keywords, refs.probability, refs.duration, refs.times, refs.cron, refs.model, refs.provider]) {
+    field.addEventListener("input", updateEditorGuidance);
+  }
+  refs.keywordMode.addEventListener("change", updateEditorGuidance);
+  refs.scope.addEventListener("input", () => {
+    updateScopeGuidance();
+    setFormError();
+  });
   refs.modernKeywords.addEventListener("click", modernisePendingKeywords);
   refs.importButton.addEventListener("click", openImportDialog);
   refs.closeImport.addEventListener("click", closeImportDialog);
@@ -1691,7 +1819,9 @@ function applyPageContext(context = {}) {
 }
 
 function restorePreferences() {
+  state.branches = parseBranchPreferences(readPref("branches.v1", null));
   const sort = readPref("sort", DEFAULT_SORT);
+  refs.sort.value = DEFAULT_SORT;
   if (Object.hasOwn(SORT_LABELS, sort)) {
     refs.sort.value = sort;
     state.filters.sort = sort;

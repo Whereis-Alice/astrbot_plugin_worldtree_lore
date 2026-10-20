@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from itertools import groupby
 from typing import Any
 
 from .models import (
@@ -23,6 +24,8 @@ DEFAULT_PAGE_SIZE = 30
 MAX_IMPORT_ENTRIES = 2_000
 
 DEFAULT_SORT = "priority"
+# Page presentation must not change runtime activation/injection ordering.
+DEFAULT_PAGE_SORT = "template"
 #: Ordering modes offered by the management Page. Sorting stays on the backend
 #: so a large library never has to be shipped to the browser just to be
 #: re-ordered there.
@@ -75,6 +78,28 @@ def normalised_sort(value: Any) -> str:
             f"未知的排序方式：{value!s}。可选：{', '.join(SORT_MODES)}"
         )
     return mode
+
+
+def template_pages(
+    entries: list[WorldTreeEntry], page_size: int
+) -> list[list[WorldTreeEntry]]:
+    """Keep a template together unless that template alone exceeds the cap.
+
+    Input is already in template order. page_size is a hard upper bound rather
+    than a promise to fill every page: a small group moves intact to the next
+    page instead of being split to fill the preceding one.
+    """
+
+    pages: list[list[WorldTreeEntry]] = [[]]
+    for _, grouped in groupby(entries, key=lambda entry: entry.template):
+        group = list(grouped)
+        if pages[-1] and len(pages[-1]) + len(group) > page_size:
+            pages.append([])
+        for start in range(0, len(group), page_size):
+            if start:
+                pages.append([])
+            pages[-1].extend(group[start : start + page_size])
+    return pages
 
 
 class RevisionConflict(RuntimeError):
@@ -227,7 +252,7 @@ class WorldTreeLibrary:
         folder: str = "",
         tag: str = "",
         template: str = "",
-        sort: str = DEFAULT_SORT,
+        sort: str = DEFAULT_PAGE_SORT,
     ) -> dict[str, Any]:
         """Search, sort and paginate on the backend instead of expanding every entry."""
 
@@ -240,7 +265,7 @@ class WorldTreeLibrary:
             raise EntryValidationError(
                 f"状态筛选只能是 {'、'.join(STATUS_FILTERS)}"
             )
-        sort = normalised_sort(sort)
+        sort = normalised_sort(sort or DEFAULT_PAGE_SORT)
         wanted_template = template.strip().lower()
         if wanted_template and wanted_template not in ENTRY_TEMPLATES:
             raise EntryValidationError(f"未知的条目模板：{template}")
@@ -280,10 +305,20 @@ class WorldTreeLibrary:
 
         matching = [entry for entry in self.list_entries(sort) if matches(entry)]
         total = len(matching)
-        total_pages = max(1, (total + page_size - 1) // page_size)
-        page = min(page, total_pages)
-        start = (page - 1) * page_size
-        items = matching[start : start + page_size]
+        group_totals: dict[str, int] = {}
+        if sort == "template":
+            pages = template_pages(matching, page_size)
+            total_pages = len(pages)
+            page = min(page, total_pages)
+            items = pages[page - 1]
+            for entry in matching:
+                key = f"tpl:{entry.template}"
+                group_totals[key] = group_totals.get(key, 0) + 1
+        else:
+            total_pages = max(1, (total + page_size - 1) // page_size)
+            page = min(page, total_pages)
+            start = (page - 1) * page_size
+            items = matching[start : start + page_size]
         folders = sorted(
             {entry.folder for entry in self._entries.values() if entry.folder},
             key=str.casefold,
@@ -299,6 +334,7 @@ class WorldTreeLibrary:
                 "page_size": page_size,
                 "total": total,
                 "total_pages": total_pages,
+                "group_totals": group_totals,
                 # Echo the effective ordering so the Page can re-sync its
                 # <select> after a stray or omitted query parameter.
                 "sort": sort,

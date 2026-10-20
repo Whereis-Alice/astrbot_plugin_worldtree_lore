@@ -242,9 +242,9 @@
             <label class="view-field" for="sortSelect">
               <span>排序</span>
               <select id="sortSelect">
+                <option value="template" selected>条目类型（模板）</option>
                 <option value="priority">优先级（小到大）</option>
                 <option value="priority_desc">优先级（大到小）</option>
-                <option value="template">条目类型（模板）</option>
                 <option value="folder">文件夹</option>
                 <option value="name">名称 A→Z</option>
                 <option value="updated">最近更新</option>
@@ -252,7 +252,7 @@
               </select>
             </label>
             <label class="view-field" for="pageSizeSelect">
-              <span>每页</span>
+              <span>每页最多</span>
               <select id="pageSizeSelect">
                 <option value="20">20</option>
                 <option value="30" selected>30</option>
@@ -264,8 +264,8 @@
             <button class="button button-secondary button-compact" id="densityButton" type="button" aria-pressed="false">
               紧凑视图
             </button>
-            <button class="button button-secondary button-compact" id="collapseAllButton" type="button">
-              收起全部
+            <button class="button button-secondary button-compact" id="collapseAllButton" type="button" title="展开或收起所有分页的分组；状态记在当前浏览器">
+              展开全部
             </button>
             <button class="button button-secondary button-compact" id="selectPageButton" type="button" disabled>
               选择本页
@@ -382,61 +382,69 @@
             </fieldset>
 
             <fieldset class="form-section" data-section="trigger">
-              <legend>触发方式</legend>
+              <legend id="triggerTitle">触发方式</legend>
               <p class="field-note" id="triggerNote"></p>
               <div class="form-grid">
-                <label class="wide">
-                  <span>关键词 / 触发器</span>
+                <label class="wide" data-field="keywords">
+                  <span id="keywordLabel">关键词 / 触发器</span>
                   <textarea id="keywordsInput" name="keywords" rows="3" maxlength="8500" placeholder="每行一个。普通文本按字面量匹配；正则请明确写为 re:&lt;表达式&gt;。"></textarea>
-                  <small>留空时仅由 Cron 触发。从上游导入的条目会自动改写成 re: 形式，匹配结果不变。</small>
+                  <small>消息包含任意一个词即可激活。普通词直接填写；正则用 re: 前缀。留空时可用「世界树 固定 &lt;名称&gt;」手动激活。</small>
                   <small class="field-warning" id="keywordWarning" hidden></small>
                 </label>
-                <label>
+                <label data-field="keyword_mode">
                   <span>关键词模式</span>
                   <select id="keywordModeInput" name="keyword_mode">
                     <option value="modern">字面量优先（推荐）</option>
                     <option value="legacy_regex">兼容旧世界书：全部按正则</option>
                   </select>
                 </label>
-                <label>
+                <label data-field="probability">
                   <span>生效概率</span>
                   <input id="probabilityInput" name="probability" type="number" min="0" max="1" step="0.01" value="1" />
-                  <small>1 表示每次命中都注入。</small>
+                  <small>取值 0～1，0.05 表示 5%。只在尝试激活时抽取；生效期间不重复抽取。</small>
                 </label>
                 <div class="legacy-hint wide" id="keywordLegacyHint" hidden>
                   <p id="keywordModeNote">此条目沿用旧世界书模式，上面每一行都按正则处理；把模式切回「字面量优先」会让这些正则变成普通文字。</p>
                   <button class="text-button" id="modernKeywordsButton" type="button">改写为 re: 形式</button>
                 </div>
-                <label class="wide">
+                <label class="wide" data-field="cron">
                   <span>Cron（分 时 日 月 周）</span>
                   <input id="cronInput" name="cron" type="text" maxlength="128" placeholder="例如：0 9 * * 1-5" />
-                  <small>填写后按计划自动注入，与关键词可以同时使用。</small>
+                  <small>到点后等待符合范围的下一次模型请求，不会主动发消息。例：0 9 * * 1-5 表示工作日 9 点。</small>
                 </label>
               </div>
             </fieldset>
 
             <fieldset class="form-section" data-section="reach">
-              <legend>生效范围与时长</legend>
+              <legend id="reachTitle">生效范围与时长</legend>
               <div class="form-grid">
-                <label>
+                <label data-field="duration">
                   <span>生效时长（秒）</span>
                   <input id="durationInput" name="duration" type="number" min="0" max="31536000" step="1" value="180" />
-                  <small>0 表示触发后长期保持。</small>
+                  <small>0 表示不限时长。重复命中不会重新计时。</small>
                 </label>
-                <label>
+                <label data-field="times">
                   <span>最多注入次数</span>
                   <input id="timesInput" name="times" type="number" min="0" max="1000000" step="1" value="5" />
                   <small>0 表示不限次数。</small>
                 </label>
                 <label class="wide">
-                  <span>适用范围</span>
+                  <span id="scopeLabel">适用范围（可选）</span>
                   <textarea id="scopeInput" name="scope" rows="2" maxlength="17000" placeholder="每行一个：admin、user:&lt;用户 ID&gt;、group:&lt;群 ID&gt; 或 session:&lt;UMO&gt;。留空代表不限。"></textarea>
+                  <small id="scopeNote"></small>
+                  <small class="field-warning" id="scopeWarning" hidden></small>
                 </label>
               </div>
             </fieldset>
 
-            <fieldset class="form-section" data-section="model">
-              <legend>模型覆盖（可选）</legend>
+            <details class="form-section editor-details" id="advancedSettings">
+              <summary id="advancedSummary">高级自定义（可选）</summary>
+              <p class="field-note" id="advancedNote"></p>
+              <div class="form-grid" id="advancedFields"></div>
+            </details>
+
+            <details class="form-section editor-details" id="modelSettings" data-section="model">
+              <summary id="modelSummary">模型覆盖（可选）</summary>
               <p class="field-note" id="modelNote">条目生效期间临时改用指定的模型或提供商，条目失效后自动回到 AstrBot 的默认设置。两项都留空表示不改动。</p>
               <div class="form-grid">
                 <label>
@@ -448,16 +456,16 @@
                   <span>提供商 ID</span>
                   <input id="providerInput" name="provider" type="text" maxlength="200" list="providerOptions" placeholder="留空表示沿用当前提供商" />
                   <datalist id="providerOptions"></datalist>
-                  <small>整体换一个服务商，适合某个模型会拦截角色设定的情况。</small>
+                  <small>使用该提供商已配置的模型时，只填这里即可，不必重复填写模型名。</small>
                 </label>
               </div>
-            </fieldset>
+            </details>
 
             <fieldset class="form-section">
               <legend>注入内容</legend>
               <div class="form-grid">
                 <label class="wide content-field">
-                  <span>正文 <em>必填</em></span>
+                  <span><span id="contentLabel">正文</span> <em>必填</em></span>
                   <textarea id="contentInput" name="content" rows="12" maxlength="50000" required placeholder="写入要让模型在触发时参考的设定、规则或背景。支持 {user_id}、{user_name}、{user}、{time}、{entry_name}。"></textarea>
                 </label>
               </div>

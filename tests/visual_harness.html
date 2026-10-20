@@ -20,8 +20,9 @@
       // modes, stats and revision handling) so the production page code can be
       // reviewed in a browser without running AstrBot.
       (() => {
-        const TEMPLATE_ORDER = ["common", "resident", "chance", "schedule", "group", "user"];
+        const TEMPLATE_ORDER = ["character", "common", "resident", "chance", "schedule", "group", "user"];
         const templates = [
+          {key: "character", label: "角色条目", defaults: {enabled: true, priority: 5, keywords: [], keyword_mode: "modern", duration: 1800, times: 0, probability: 1}},
           {key: "common", label: "常规条目", defaults: {enabled: true, priority: 50, keywords: [], keyword_mode: "modern", duration: 180, times: 5, probability: 1}},
           {key: "resident", label: "常驻条目", defaults: {enabled: true, priority: 10, keywords: ["re:.*"], keyword_mode: "modern", duration: 0, times: 0, probability: 1}},
           {key: "chance", label: "随机条目", defaults: {enabled: true, priority: 30, keywords: ["re:.*"], keyword_mode: "modern", duration: 180, times: 1, probability: 0.05}},
@@ -86,6 +87,16 @@
         let revision = 7;
         let nextId = 11;
         let entries = seed.concat(filler).map((entry) => ({...entry, created_at: entry.updated_at}));
+        if (new URLSearchParams(location.search).get("fixture") === "group-boundary") {
+          const counts = [6, 8, 10, 3, 2, 2, 2];
+          entries = templates.flatMap((template, index) => Array.from({length: counts[index]}, (_, number) => ({
+            ...template.defaults, id: `fixture-${template.key}-${number}`, template: template.key,
+            name: template.label + " " + (number + 1), content: "分页回归测试正文。", tags: [], folder: "",
+            cron: template.defaults.cron || "", keyword_mode: "modern",
+            scope: template.key === "group" ? ["group:123"] : template.key === "user" ? ["user:456"] : [],
+            created_at: NOW, updated_at: NOW,
+          })));
+        }
 
         const clone = (value) => JSON.parse(JSON.stringify(value));
         const summary = (entry) => ({
@@ -199,21 +210,40 @@
           onContext: () => () => {},
           apiGet: async (endpoint, params = {}) => {
             if (endpoint === "entries") {
-              const sort = params.sort || "priority";
+              const sort = params.sort || "template";
               if (!SORT_MODES.includes(sort)) throw new Error("未知的排序方式：" + sort);
               const items = filtered(params).slice().sort((a, b) => compare(sortKey(a, sort), sortKey(b, sort)));
               const size = Number(params.page_size || 30);
-              const pages = Math.max(1, Math.ceil(items.length / size));
+              const chunks = [[]];
+              const groupTotals = {};
+              if (sort === "template") {
+                for (const key of TEMPLATE_ORDER) {
+                  const group = items.filter((entry) => entry.template === key);
+                  if (!group.length) continue;
+                  groupTotals["tpl:" + key] = group.length;
+                  if (chunks.at(-1).length && chunks.at(-1).length + group.length > size) chunks.push([]);
+                  for (let start = 0; start < group.length; start += size) {
+                    if (start) chunks.push([]);
+                    chunks.at(-1).push(...group.slice(start, start + size));
+                  }
+                }
+              } else {
+                chunks.length = 0;
+                for (let start = 0; start < items.length; start += size) chunks.push(items.slice(start, start + size));
+                if (!chunks.length) chunks.push([]);
+              }
+              const pages = chunks.length;
               const page = Math.min(Math.max(1, Number(params.page || 1)), pages);
               return {
                 revision,
-                entries: items.slice((page - 1) * size, page * size).map(summary),
-                pagination: {page, page_size: size, total: items.length, total_pages: pages, sort},
+                entries: chunks[page - 1].map(summary),
+                pagination: {page, page_size: size, total: items.length, total_pages: pages, sort, group_totals: groupTotals},
                 facets: facets(),
                 stats: stats(),
                 templates: clone(templates)
               };
             }
+            if (endpoint === "providers") return {providers: [{id: "test-provider", model: "test-model", type: "openai_chat_completion"}]};
             if (endpoint === "diagnostics") return {revision, stats: stats(), invalid_cron_entries: {}};
             if (endpoint.startsWith("entry/")) {
               const entry = entries.find((item) => item.id === endpoint.split("/")[1]);
@@ -298,7 +328,9 @@
         throw new Error(`无法加载页面脚本：HTTP ${scriptResponse.status}`);
       }
       const moduleUrl = URL.createObjectURL(
-        new Blob([await scriptResponse.text()], {type: "text/javascript"}),
+        new Blob([(await scriptResponse.text()).replace(
+          '"./editor-policy.js"', JSON.stringify(new URL("../pages/worldtree/editor-policy.js", location.href).href),
+        )], {type: "text/javascript"}),
       );
       try {
         await import(moduleUrl);

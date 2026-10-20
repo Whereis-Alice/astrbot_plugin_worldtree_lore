@@ -27,7 +27,7 @@ from astrbot.api.web import (
 from astrbot.core.agent.message import TextPart
 
 from .worldtree.files import MAX_IMPORT_BYTES, dump_entries, load_entries_from_bytes
-from .worldtree.library import RevisionConflict, WorldTreeLibrary
+from .worldtree.library import DEFAULT_PAGE_SORT, RevisionConflict, WorldTreeLibrary
 from .worldtree.models import (
     CHARACTER_TEMPLATE,
     ENTRY_TEMPLATES,
@@ -681,7 +681,7 @@ class WorldTreeLorePlugin(Star):
                     folder=request.query.get("folder", ""),
                     tag=request.query.get("tag", ""),
                     template=request.query.get("template", ""),
-                    sort=request.query.get("sort", "priority"),
+                    sort=request.query.get("sort", DEFAULT_PAGE_SORT),
                 )
             )
         except EntryValidationError as exc:
