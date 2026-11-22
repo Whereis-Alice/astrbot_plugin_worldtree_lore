@@ -8,6 +8,7 @@ LLM tools, or configuration identifiers.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -201,6 +202,7 @@ class WorldTreeLorePlugin(Star):
             self._apply_model_override(req, active)
             persona, lore, injected = self._build_injection(event, active)
             if not persona and not lore:
+                self._log_injection(ctx, active, injected, chars=0)
                 return
 
             target = str(
@@ -219,15 +221,62 @@ class WorldTreeLorePlugin(Star):
                 self._write_payload(req, lore, target)
             for entry in injected:
                 entry.consume()
-            logger.debug(
-                "[worldtree] injected %d entry(s): %s",
-                len(injected),
-                ", ".join(entry.name for entry in injected),
-            )
+            self._log_injection(ctx, active, injected, chars=len(persona) + len(lore))
         except Exception:  # noqa: BLE001 - request hooks must not break normal replies
             # A malformed user event or one problematic entry must never stop
             # AstrBot's normal LLM request path.
             logger.exception("[worldtree] failed to prepare lore context")
+
+    def _log_injection(
+        self,
+        ctx: ActivationContext,
+        active: list[WorldTreeEntry],
+        injected: list[WorldTreeEntry],
+        *,
+        chars: int,
+    ) -> None:
+        """Report only entries actually attached to the request, without bodies."""
+
+        if not self._bool_config("log_injected_entries", True):
+            return
+
+        # Quoting prevents entry names or session IDs with newlines from
+        # masquerading as separate log records.
+        session = json.dumps(ctx.session_id or "未知会话", ensure_ascii=False)
+
+        def labels(entries: list[WorldTreeEntry]) -> str:
+            return "、".join(
+                f"{json.dumps(entry.name, ensure_ascii=False)}［{self._template_label(entry.template)}］"
+                for entry in entries
+            )
+
+        selected_ids = {entry.id for entry in injected}
+        skipped = [entry for entry in active if entry.id not in selected_ids]
+        if not injected:
+            if not active:
+                reason = "无生效条目"
+            elif self._int_config("max_inject_count", 6, minimum=0, maximum=50) == 0:
+                reason = "注入已关闭：单次最多注入条目数为 0"
+            else:
+                reason = "生效条目超出本轮字符预算"
+            details = f" | 未注入：{labels(skipped)}" if skipped else ""
+            logger.info("[worldtree] 会话 %s | 本轮未注入条目（%s）%s", session, reason, details)
+            return
+
+        character_count = sum(entry.template == CHARACTER_TEMPLATE for entry in injected)
+        details = (
+            f" | 未注入（条数或字符预算限制）：{labels(skipped)}" if skipped else ""
+        )
+        logger.info(
+            "[worldtree] 会话 %s | 本轮已注入 %d 条（角色 %d / 设定 %d，%d 字符）：%s%s",
+            session,
+            len(injected),
+            character_count,
+            len(injected) - character_count,
+            chars,
+            labels(injected),
+            details,
+        )
 
     @filter.on_waiting_llm_request()
     async def on_waiting_llm_request(self, event: AstrMessageEvent) -> None:

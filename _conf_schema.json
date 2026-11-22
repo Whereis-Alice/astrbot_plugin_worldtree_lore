@@ -52,6 +52,12 @@
     "default": 1440,
     "slider": {"min": 5, "max": 43200, "step": 5}
   },
+  "log_injected_entries": {
+    "type": "bool",
+    "description": "在后台日志显示本轮注入条目",
+    "hint": "默认开启。每次模型请求以 INFO 级别列出实际注入的名称、类型、会话和数量；超出预算的生效条目单独标记为未注入。没有注入时也会说明原因。不输出条目正文。关闭后停止输出这些摘要。",
+    "default": true
+  },
   "enable_llm_entry_tool": {
     "type": "bool",
     "description": "允许模型为管理员创建条目",
