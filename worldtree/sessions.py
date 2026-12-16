@@ -13,6 +13,7 @@ from .models import ActivationContext, WorldTreeEntry
 class _SessionState:
     active: dict[str, WorldTreeEntry] = field(default_factory=dict)
     blocked_ids: set[str] = field(default_factory=set)
+    consumed_cron: dict[str, float] = field(default_factory=dict)
     touched_at: float = field(default_factory=time.time)
 
 
@@ -54,6 +55,14 @@ class WorldTreeSessionStore:
             if not allow_same_priority and old.priority == instance.priority:
                 state.active.pop(old_id, None)
 
+    def consumed_cron_for(self, session_id: str) -> dict[str, float]:
+        """Return per-entry cron timestamps already accepted by this session."""
+
+        state = self._states.get(session_id)
+        if not state or not state.consumed_cron:
+            return {}
+        return dict(state.consumed_cron)
+
     def activate(
         self,
         ctx: ActivationContext,
@@ -83,10 +92,11 @@ class WorldTreeSessionStore:
                 exclusive_templates=exclusive_templates,
             )
             state.active[instance.id] = instance
-            # A scheduled signal is consumed only after a session actually
-            # accepts the entry. A blocked session must not steal the signal
-            # from another eligible conversation.
-            definition.consume_cron_signal()
+            # Record cron consumption per session so one active room does not
+            # starve other eligible rooms, while this room will not re-fire
+            # within the same cron window.
+            if definition.cron_fired_at is not None:
+                state.consumed_cron[definition.id] = definition.cron_fired_at
             attached.append(instance.id)
         return attached
 
@@ -133,7 +143,7 @@ class WorldTreeSessionStore:
         for entry_id in entry_ids:
             if state.active.pop(entry_id, None) is not None:
                 removed.append(entry_id)
-        if not state.active and not state.blocked_ids:
+        if not state.active and not state.blocked_ids and not state.consumed_cron:
             self._states.pop(session_id, None)
         return removed
 
@@ -148,12 +158,17 @@ class WorldTreeSessionStore:
         return changed
 
     def unblock(self, session_id: str, entry_ids: Iterable[str]) -> list[str]:
-        state = self._state(session_id)
+        state = self._states.get(session_id)
+        if not state:
+            return []
+        state.touched_at = time.time()
         changed: list[str] = []
         for entry_id in entry_ids:
             if entry_id in state.blocked_ids:
                 state.blocked_ids.remove(entry_id)
                 changed.append(entry_id)
+        if not state.active and not state.blocked_ids and not state.consumed_cron:
+            self._states.pop(session_id, None)
         return changed
 
     def active_for(self, ctx: ActivationContext) -> list[WorldTreeEntry]:
@@ -189,8 +204,9 @@ class WorldTreeSessionStore:
         state.active.clear()
         if include_blocks:
             state.blocked_ids.clear()
+            state.consumed_cron.clear()
         state.touched_at = time.time()
-        if not state.blocked_ids:
+        if not state.blocked_ids and not state.consumed_cron:
             self._states.pop(session_id, None)
 
     def reconcile(self, definitions: Iterable[WorldTreeEntry]) -> None:
@@ -205,7 +221,10 @@ class WorldTreeSessionStore:
                     continue
                 state.active[entry_id] = definition.with_runtime_from(active)
             state.blocked_ids.intersection_update(current)
-            if not state.active and not state.blocked_ids:
+            for entry_id in list(state.consumed_cron):
+                if entry_id not in current:
+                    state.consumed_cron.pop(entry_id, None)
+            if not state.active and not state.blocked_ids and not state.consumed_cron:
                 self._states.pop(session_id, None)
 
     def prune_idle(self, *, max_idle_seconds: int) -> int:

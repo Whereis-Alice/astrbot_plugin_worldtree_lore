@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from itertools import groupby
+from pathlib import Path
 from typing import Any
 
 from .models import (
@@ -15,6 +16,7 @@ from .models import (
     legacy_keywords_to_modern,
     prepared_entry_payload,
 )
+from .storage import AtomicLibraryStorage
 
 #: Bumped to 3 in v1.4.0, which folds legacy whole-list regex entries onto the
 #: single re:<pattern> convention on first load.
@@ -136,12 +138,20 @@ class WorldTreeLibrary:
     unit test.
     """
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, *, storage_path: Path | None = None) -> None:
         self._config = config
+        self._storage: AtomicLibraryStorage | None = (
+            AtomicLibraryStorage(storage_path) if storage_path is not None else None
+        )
         self._entries: dict[str, WorldTreeEntry] = {}
         self._revision = 0
         self._loaded = False
         self.on_changed: list[Callable[[], None]] = []
+
+    def bind_storage(self, storage_path: Path) -> None:
+        """Attach an atomic file backend before ``load()`` runs."""
+
+        self._storage = AtomicLibraryStorage(storage_path)
 
     @property
     def revision(self) -> int:
@@ -152,18 +162,40 @@ class WorldTreeLibrary:
         return self.list_entries()
 
     def load(self) -> dict[str, Any]:
-        """Load config data defensively so one bad imported row cannot break boot."""
+        """Load persisted data defensively so one bad imported row cannot break boot."""
 
-        raw_entries = self._config.get("entry_storage", [])
-        stored_version = int(self._config.get("data_version", 0) or 0)
+        migrated_to_file = False
+        repaired = False
+        skipped: list[str] = []
+        raw_entries: Any
+        stored_version: int
+        loaded_revision: int
+
+        if self._storage is not None and self._storage.exists():
+            try:
+                file_data = self._storage.load() or {}
+                raw_entries = file_data.get("entries", [])
+                stored_version = int(file_data.get("data_version", DATA_VERSION) or 0)
+                loaded_revision = max(0, int(file_data.get("library_revision", 0) or 0))
+            except (OSError, TypeError, ValueError) as exc:
+                repaired = True
+                skipped.append(f"独立存储文件读取失败，已回退到插件配置：{exc}")
+                raw_entries = self._config.get("entry_storage", [])
+                stored_version = int(self._config.get("data_version", 0) or 0)
+                loaded_revision = self._read_revision()
+        else:
+            raw_entries = self._config.get("entry_storage", [])
+            stored_version = int(self._config.get("data_version", 0) or 0)
+            loaded_revision = self._read_revision()
+            if self._storage is not None:
+                migrated_to_file = True
+
         # Entries imported before v1.4.0 kept the upstream "every keyword is a
         # regex" mode. Fold them onto the single re:<pattern> convention exactly
         # once, so changing an entry's keyword mode later can never silently
         # turn a bare pattern into a literal string.
         modernise = stored_version < 3
         modernised = 0
-        repaired = False
-        skipped: list[str] = []
         if not isinstance(raw_entries, list):
             raw_entries = []
             repaired = True
@@ -207,12 +239,16 @@ class WorldTreeLibrary:
             skipped.append(
                 f"{modernised} 个旧世界书条目的关键词已改写为 re: 形式，匹配结果不变"
             )
+        if migrated_to_file and entries:
+            skipped.append(
+                f"已将 {len(entries)} 个条目迁移至独立原子存储文件 library.json"
+            )
 
         self._entries = entries
-        self._revision = self._read_revision()
+        self._revision = loaded_revision
         self._loaded = True
-        if repaired or stored_version != DATA_VERSION:
-            self._persist(increment=False)
+        if repaired or migrated_to_file or stored_version != DATA_VERSION:
+            self._persist(increment=False, flush_legacy_config=migrated_to_file)
         return {
             "loaded": len(entries),
             "repaired": repaired,
@@ -455,6 +491,8 @@ class WorldTreeLibrary:
             raise EntryValidationError("没有找到所选条目")
 
         changed: list[str] = []
+        staged_updates: dict[str, WorldTreeEntry] = {}
+        staged_deletes: list[str] = []
         now = int(time.time())
         if action == "set_enabled":
             enabled = value if isinstance(value, bool) else None
@@ -462,7 +500,7 @@ class WorldTreeLibrary:
                 raise EntryValidationError("批量开关需要布尔值")
             for entry in selected:
                 if entry.enabled != enabled:
-                    self._entries[entry.id] = WorldTreeEntry.from_dict(
+                    staged_updates[entry.id] = WorldTreeEntry.from_dict(
                         {**entry.to_dict(), "enabled": enabled, "updated_at": now}
                     )
                     changed.append(entry.id)
@@ -471,7 +509,7 @@ class WorldTreeLibrary:
                 raise EntryValidationError("文件夹必须是文本")
             for entry in selected:
                 if entry.folder != value.strip():
-                    self._entries[entry.id] = WorldTreeEntry.from_dict(
+                    staged_updates[entry.id] = WorldTreeEntry.from_dict(
                         {**entry.to_dict(), "folder": value, "updated_at": now}
                     )
                     changed.append(entry.id)
@@ -490,7 +528,7 @@ class WorldTreeLibrary:
                         continue
                 else:
                     continue
-                self._entries[entry.id] = WorldTreeEntry.from_dict(
+                staged_updates[entry.id] = WorldTreeEntry.from_dict(
                     {**entry.to_dict(), "tags": tags, "updated_at": now}
                 )
                 changed.append(entry.id)
@@ -503,7 +541,7 @@ class WorldTreeLibrary:
                 converted = legacy_keywords_to_modern(entry.keywords)
                 if converted is None:
                     continue
-                self._entries[entry.id] = WorldTreeEntry.from_dict(
+                staged_updates[entry.id] = WorldTreeEntry.from_dict(
                     {
                         **entry.to_dict(),
                         "keywords": converted,
@@ -514,12 +552,16 @@ class WorldTreeLibrary:
                 changed.append(entry.id)
         elif action == "delete":
             for entry in selected:
-                self._entries.pop(entry.id, None)
+                staged_deletes.append(entry.id)
                 changed.append(entry.id)
         else:
             raise EntryValidationError("不支持的批量操作")
 
         if changed:
+            for entry_id, updated in staged_updates.items():
+                self._entries[entry_id] = updated
+            for entry_id in staged_deletes:
+                self._entries.pop(entry_id, None)
             self._persist()
         return {"changed": changed, "missing": missing, "revision": self._revision}
 
@@ -543,7 +585,11 @@ class WorldTreeLibrary:
         modernised = 0
         messages: list[str] = []
         changed = False
-        names = {item.name.casefold() for item in self._entries.values()}
+        staged: dict[str, WorldTreeEntry] = dict(self._entries)
+        name_to_id: dict[str, str] = {
+            item.name.casefold(): item.id for item in staged.values()
+        }
+        existing_ids = set(self._entries)
         for index, raw in enumerate(raw_list, start=1):
             try:
                 if not isinstance(raw, dict):
@@ -560,13 +606,17 @@ class WorldTreeLibrary:
                 messages.append(f"第 {index} 项未导入：{exc}")
                 continue
 
-            existing = self.get_by_name(entry.name)
+            folded = entry.name.casefold()
+            existing_id = name_to_id.get(folded)
+            existing = staged.get(existing_id) if existing_id is not None else None
             if existing is not None:
+                in_library = existing.id in existing_ids
                 if strategy == "skip":
                     skipped += 1
-                    messages.append(f"已跳过同名条目“{entry.name}”")
+                    label = "同名条目" if in_library else "同批次重名条目"
+                    messages.append(f"已跳过{label}“{entry.name}”")
                     continue
-                if strategy == "replace":
+                if strategy == "replace" and in_library:
                     entry = WorldTreeEntry.from_dict(
                         {
                             **entry.to_dict(),
@@ -575,31 +625,21 @@ class WorldTreeLibrary:
                             "updated_at": int(time.time()),
                         }
                     )
-                    self._entries[entry.id] = entry
+                    staged[entry.id] = entry
                     replaced += 1
                     changed = True
                     continue
-                new_name = self._unique_name(entry.name, names)
+                new_name = self._unique_name(entry.name, set(name_to_id))
                 entry = WorldTreeEntry.from_dict({**entry.to_dict(), "name": new_name})
                 renamed += 1
 
-            # A name that appeared earlier in the current import also needs a
-            # deterministic policy rather than silently overwriting itself.
-            if entry.name.casefold() in names:
-                if strategy == "skip":
-                    skipped += 1
-                    messages.append(f"已跳过同批次重名条目“{entry.name}”")
-                    continue
-                new_name = self._unique_name(entry.name, names)
-                entry = WorldTreeEntry.from_dict({**entry.to_dict(), "name": new_name})
-                renamed += 1
-
-            self._entries[entry.id] = entry
-            names.add(entry.name.casefold())
+            staged[entry.id] = entry
+            name_to_id[entry.name.casefold()] = entry.id
             added += 1
             changed = True
 
         if changed:
+            self._entries = staged
             self._persist()
         if modernised:
             # Lead with this note: the per-entry messages below are truncated.
@@ -616,8 +656,19 @@ class WorldTreeLibrary:
         entry.mark_cron_fired()
         return True
 
-    def activation_candidates(self, ctx, text: str) -> list[WorldTreeEntry]:
-        return [entry for entry in self.list_entries() if entry.try_activate(ctx, text)]
+    def activation_candidates(
+        self,
+        ctx,
+        text: str,
+        *,
+        consumed_cron: Mapping[str, float] | None = None,
+    ) -> list[WorldTreeEntry]:
+        consumed = consumed_cron or {}
+        return [
+            entry
+            for entry in self.list_entries()
+            if entry.try_activate(ctx, text, consumed_cron_at=consumed.get(entry.id))
+        ]
 
     def _read_revision(self) -> int:
         try:
@@ -626,13 +677,31 @@ class WorldTreeLibrary:
             return 0
         return max(0, value)
 
-    def _persist(self, *, increment: bool = True) -> None:
+    def _persist(
+        self, *, increment: bool = True, flush_legacy_config: bool = False
+    ) -> None:
         if increment:
             self._revision += 1
-        self._config["entry_storage"] = [entry.to_dict() for entry in self.list_entries()]
-        self._config["library_revision"] = self._revision
-        self._config["data_version"] = DATA_VERSION
-        self._config.save_config()
+        serialised_entries = [entry.to_dict() for entry in self.list_entries()]
+        if self._storage is not None:
+            self._storage.save(
+                {
+                    "format": "worldtree-lore-store/v1",
+                    "data_version": DATA_VERSION,
+                    "library_revision": self._revision,
+                    "entries": serialised_entries,
+                }
+            )
+            if flush_legacy_config and self._config.get("entry_storage"):
+                self._config["entry_storage"] = []
+                self._config["library_revision"] = self._revision
+                self._config["data_version"] = DATA_VERSION
+                self._config.save_config()
+        else:
+            self._config["entry_storage"] = serialised_entries
+            self._config["library_revision"] = self._revision
+            self._config["data_version"] = DATA_VERSION
+            self._config.save_config()
         self._emit_changed()
 
     def _emit_changed(self) -> None:

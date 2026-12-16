@@ -279,6 +279,31 @@ def _normalise_string_list(
     return result
 
 
+def _validate_scopes(scopes: list[str]) -> list[str]:
+    for item in scopes:
+        for prefix, label in (
+            ("user:", "用户 ID"),
+            ("group:", "群聊 ID"),
+            ("session:", "会话 ID"),
+        ):
+            if item.startswith(prefix) and not item[len(prefix) :].strip():
+                raise EntryValidationError(f"生效范围中的 {prefix} 后面必须填写具体的{label}")
+    return scopes
+
+
+def _validate_cron(cron: str) -> None:
+    if not cron:
+        return
+    if len(cron.split()) != 5:
+        raise EntryValidationError("Cron 表达式必须是标准的 5 段格式：分 时 日 月 周")
+    from .scheduler import validate_cron_expression
+
+    try:
+        validate_cron_expression(cron)
+    except (TypeError, ValueError) as exc:
+        raise EntryValidationError(f"无效的 Cron 表达式“{cron}”：{exc}") from exc
+
+
 def _normalise_model_name(value: Any, field_name: str) -> str:
     """Validate an optional model / provider override; empty means "keep default"."""
 
@@ -381,9 +406,11 @@ class WorldTreeEntry:
     _matchers: list[tuple[str, str | re.Pattern[str]]] = field(
         default_factory=list, init=False, repr=False
     )
+    _skip_compile: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        self._compile_matchers()
+        if not self._skip_compile:
+            self._compile_matchers()
 
     @classmethod
     def from_dict(
@@ -443,8 +470,7 @@ class WorldTreeEntry:
             raise EntryValidationError(
                 f"Cron 表达式长度不能超过 {MAX_CRON_LENGTH} 个字符"
             )
-        if cron and len(cron.split()) != 5:
-            raise EntryValidationError("Cron 表达式必须是标准的 5 段格式：分 时 日 月 周")
+        _validate_cron(cron)
 
         keyword_mode = _normalise_keyword_mode(value("keyword_mode", "modern"))
         keywords = _normalise_string_list(
@@ -453,11 +479,13 @@ class WorldTreeEntry:
             maximum_items=MAX_KEYWORDS,
             maximum_length=MAX_KEYWORD_LENGTH,
         )
-        scope = _normalise_string_list(
-            value("scope", []),
-            "生效范围",
-            maximum_items=MAX_SCOPES,
-            maximum_length=MAX_SCOPE_LENGTH,
+        scope = _validate_scopes(
+            _normalise_string_list(
+                value("scope", []),
+                "生效范围",
+                maximum_items=MAX_SCOPES,
+                maximum_length=MAX_SCOPE_LENGTH,
+            )
         )
         tags = _normalise_string_list(
             value("tags", []),
@@ -601,9 +629,34 @@ class WorldTreeEntry:
         }
 
     def clone_runtime(self) -> WorldTreeEntry:
-        """Make an isolated session copy from the persistent definition."""
+        """Make an isolated session copy reusing already-compiled matchers."""
 
-        return WorldTreeEntry.from_dict(self.to_dict())
+        clone = WorldTreeEntry.__new__(WorldTreeEntry)
+        clone.id = self.id
+        clone.name = self.name
+        clone.content = self.content
+        clone.enabled = self.enabled
+        clone.priority = self.priority
+        clone.keywords = list(self.keywords)
+        clone.keyword_mode = self.keyword_mode
+        clone.scope = list(self.scope)
+        clone.cron = self.cron
+        clone.duration = self.duration
+        clone.times = self.times
+        clone.probability = self.probability
+        clone.folder = self.folder
+        clone.tags = list(self.tags)
+        clone.template = self.template
+        clone.model = self.model
+        clone.provider = self.provider
+        clone.created_at = self.created_at
+        clone.updated_at = self.updated_at
+        clone._activated_at = None
+        clone._inject_count = 0
+        clone._cron_fired_at = None
+        clone._matchers = list(self._matchers)
+        clone._skip_compile = True
+        return clone
 
     def with_runtime_from(self, previous: WorldTreeEntry) -> WorldTreeEntry:
         """Adopt a new definition without resetting an active session lifecycle."""
@@ -620,16 +673,24 @@ class WorldTreeEntry:
     def consume(self) -> None:
         self._inject_count += 1
 
+    @property
+    def cron_fired_at(self) -> float | None:
+        return self._cron_fired_at
+
     def mark_cron_fired(self) -> None:
         self._cron_fired_at = time.time()
 
     def consume_cron_signal(self) -> None:
-        """Close a pending schedule signal after a session accepts it."""
+        """Close a pending schedule signal manually when needed."""
 
         self._cron_fired_at = None
 
-    def _cron_window_open(self, now: float) -> bool:
+    def _cron_window_open(
+        self, now: float, *, consumed_cron_at: float | None = None
+    ) -> bool:
         if self._cron_fired_at is None:
+            return False
+        if consumed_cron_at is not None and consumed_cron_at == self._cron_fired_at:
             return False
         # A zero-duration entry is allowed to remain active indefinitely once
         # triggered, but a cron signal itself must not remain pending forever.
@@ -639,17 +700,17 @@ class WorldTreeEntry:
     def _scope_allows(self, ctx: ActivationContext) -> bool:
         if not self.scope:
             return True
-        legacy_values = {ctx.user_id, ctx.group_id, ctx.session_id}
+        legacy_values = {v for v in (ctx.user_id, ctx.group_id, ctx.session_id) if v}
         for scope in self.scope:
             if scope == "admin" and ctx.is_admin:
                 return True
             if scope in legacy_values:
                 return True
-            if scope.startswith("user:") and scope[5:] == ctx.user_id:
+            if scope.startswith("user:") and ctx.user_id and scope[5:] == ctx.user_id:
                 return True
-            if scope.startswith("group:") and scope[6:] == ctx.group_id:
+            if scope.startswith("group:") and ctx.group_id and scope[6:] == ctx.group_id:
                 return True
-            if scope.startswith("session:") and scope[8:] == ctx.session_id:
+            if scope.startswith("session:") and ctx.session_id and scope[8:] == ctx.session_id:
                 return True
         return False
 
@@ -665,14 +726,20 @@ class WorldTreeEntry:
                 return True
         return False
 
-    def try_activate(self, ctx: ActivationContext, text: str) -> bool:
-        """Apply pure eligibility gates and consume one cron signal when used."""
+    def try_activate(
+        self,
+        ctx: ActivationContext,
+        text: str,
+        *,
+        consumed_cron_at: float | None = None,
+    ) -> bool:
+        """Apply pure eligibility gates for one session without mutating global state."""
 
         if not self.enabled or not self._scope_allows(ctx):
             return False
         now = time.time()
         text_hit = self.matches_text(text)
-        cron_hit = self._cron_window_open(now)
+        cron_hit = self._cron_window_open(now, consumed_cron_at=consumed_cron_at)
         if not text_hit and not cron_hit:
             return False
         if self.probability <= 0:

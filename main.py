@@ -47,8 +47,12 @@ MAX_EXPORT_FILES = 12
 #: Marks a turn whose activation already ran in the waiting hook, so the later
 #: request hook must not roll probabilities or cron signals a second time.
 TURN_RESOLVED_EXTRA = "worldtree_lore_turn_resolved"
+#: Caches the rendered payload for the current user turn so multi-step tool
+#: calling loops see consistent lore and never consume entry uses twice.
+TURN_PAYLOAD_EXTRA = "worldtree_lore_turn_payload"
 #: The event extra AstrBot reads when choosing the provider for one turn.
 SELECTED_PROVIDER_EXTRA = "selected_provider"
+_COMMAND_GROUP_NAMES = ("世界树", "世界树书", "worldtree")
 #: Opening/closing wrapper for reference lore: facts the reply may draw on.
 LORE_WRAPPER = (
     (
@@ -166,6 +170,7 @@ class WorldTreeLorePlugin(Star):
         self._data_dir = StarTools.get_data_dir(PLUGIN_NAME)
         self._export_dir = self._data_dir / "exports"
         self._export_dir.mkdir(parents=True, exist_ok=True)
+        self.library.bind_storage(self._data_dir / "library.json")
         report = self.library.load()
         for message in report["messages"]:
             logger.warning("[worldtree] %s", message)
@@ -194,14 +199,39 @@ class WorldTreeLorePlugin(Star):
         try:
             ctx = self._activation_context(event)
             self._filter_llm_entry_tool(req, ctx)
+
+            # AstrBot may invoke on_llm_request multiple times for one user
+            # turn when the model executes tool calls. Reusing the first pass's
+            # rendered payload keeps times=1 entries alive for the final answer
+            # and prevents double-decrementing remaining use counts.
+            cached = self._safe_extra(event, TURN_PAYLOAD_EXTRA)
+            if isinstance(cached, dict):
+                if cached.get("model"):
+                    req.model = cached["model"]
+                if cached.get("persona"):
+                    self._write_payload(req, cached["persona"], cached["persona_target"])
+                if cached.get("lore"):
+                    self._write_payload(req, cached["lore"], cached["target"])
+                return
+
             if self._safe_extra(event, TURN_RESOLVED_EXTRA):
                 # Activation already happened in the waiting hook for this turn.
                 active = self.sessions.active_for(ctx)
             else:
                 active = self._resolve_active(event, ctx)
-            self._apply_model_override(req, active)
+            chosen_model = self._apply_model_override(req, active)
             persona, lore, injected = self._build_injection(event, active)
             if not persona and not lore:
+                self._cache_turn_payload(
+                    event,
+                    {
+                        "persona": "",
+                        "lore": "",
+                        "target": "",
+                        "persona_target": "",
+                        "model": chosen_model,
+                    },
+                )
                 self._log_injection(ctx, active, injected, chars=0)
                 return
 
@@ -221,6 +251,16 @@ class WorldTreeLorePlugin(Star):
                 self._write_payload(req, lore, target)
             for entry in injected:
                 entry.consume()
+            self._cache_turn_payload(
+                event,
+                {
+                    "persona": persona,
+                    "lore": lore,
+                    "target": target,
+                    "persona_target": persona_target,
+                    "model": chosen_model,
+                },
+            )
             self._log_injection(ctx, active, injected, chars=len(persona) + len(lore))
         except Exception:  # noqa: BLE001 - request hooks must not break normal replies
             # A malformed user event or one problematic entry must never stop
@@ -956,6 +996,7 @@ class WorldTreeLorePlugin(Star):
                 "injection_target": self._config.get(
                     "injection_target", "extra_user_content"
                 ),
+                "storage_backend": "file" if self._data_dir is not None else "config",
             }
         )
 
@@ -998,7 +1039,11 @@ class WorldTreeLorePlugin(Star):
     ) -> list[WorldTreeEntry]:
         """Run keyword/cron activation for this turn and return what is live."""
 
-        candidates = self.library.activation_candidates(ctx, event.message_str or "")
+        candidates = self.library.activation_candidates(
+            ctx,
+            event.message_str or "",
+            consumed_cron=self.sessions.consumed_cron_for(ctx.session_id),
+        )
         self.sessions.activate(
             ctx,
             candidates,
@@ -1017,6 +1062,14 @@ class WorldTreeLorePlugin(Star):
         except Exception:  # noqa: BLE001 - adapter implementations may raise
             logger.debug("[worldtree] could not mark this turn as resolved")
 
+    def _cache_turn_payload(
+        self, event: AstrMessageEvent, payload: dict[str, str]
+    ) -> None:
+        try:
+            event.set_extra(TURN_PAYLOAD_EXTRA, payload)
+        except Exception:  # noqa: BLE001 - adapter implementations may raise
+            logger.debug("[worldtree] could not cache turn payload")
+
     @staticmethod
     def _safe_extra(event: AstrMessageEvent, key: str) -> Any:
         try:
@@ -1026,7 +1079,7 @@ class WorldTreeLorePlugin(Star):
 
     def _apply_model_override(
         self, req: ProviderRequest, entries: list[WorldTreeEntry]
-    ) -> None:
+    ) -> str:
         """Let the highest-priority active entry pick the model for this turn.
 
         Only the model name is overridden here; the provider itself is chosen in
@@ -1034,12 +1087,13 @@ class WorldTreeLorePlugin(Star):
         """
 
         if not self._bool_config("enable_model_switch", True):
-            return
+            return ""
         model = next((entry.model for entry in entries if entry.model), "")
         if not model:
-            return
+            return ""
         req.model = model
         logger.debug("[worldtree] switched model to %s for this turn", model)
+        return model
 
     @staticmethod
     def _write_payload(req: ProviderRequest, payload: str, target: str) -> None:
@@ -1104,7 +1158,21 @@ class WorldTreeLorePlugin(Star):
 
     @staticmethod
     def _command_tail(event: AstrMessageEvent) -> str:
-        parts = (event.message_str or "").strip().split(maxsplit=2)
+        raw = (event.message_str or "").replace("\u3000", " ").strip()
+        if not raw:
+            return ""
+        tokens = raw.split()
+        # Locate the command group token (allowing leading wake prefix or /)
+        # and return everything after "<group> <subcommand>".
+        for idx, token in enumerate(tokens):
+            normalised = token.lstrip("/!！.#").casefold()
+            if normalised in _COMMAND_GROUP_NAMES and idx + 1 < len(tokens):
+                # Re-split from the group token to preserve interior spacing/newlines.
+                pos = raw.find(token)
+                remainder = raw[pos + len(token) :].lstrip()
+                _, _, tail = remainder.partition(tokens[idx + 1])
+                return tail.strip()
+        parts = raw.split(maxsplit=2)
         return parts[2].strip() if len(parts) >= 3 else ""
 
     @staticmethod

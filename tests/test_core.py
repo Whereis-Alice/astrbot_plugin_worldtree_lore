@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import json
+import tempfile
+import time
 import unittest
+from pathlib import Path
 
 from worldtree.files import dump_entries, load_entries_from_bytes
 from worldtree.library import RevisionConflict, WorldTreeLibrary
 from worldtree.models import (
+    MAX_TAGS,
     ActivationContext,
     EntryValidationError,
     WorldTreeEntry,
 )
 from worldtree.rendering import render_content, standard_values
-from worldtree.scheduler import _normalise_weekday_field
+from worldtree.scheduler import _normalise_weekday_field, build_trigger
 from worldtree.sessions import WorldTreeSessionStore
 
 
@@ -86,16 +90,68 @@ class SessionStoreTests(unittest.TestCase):
         definition = make_entry(keywords=[], cron="* * * * *")
         blocked_ctx = ActivationContext(session_id="blocked")
         allowed_ctx = ActivationContext(session_id="allowed")
-        later_ctx = ActivationContext(session_id="later")
+        second_room_ctx = ActivationContext(session_id="second-room")
         store = WorldTreeSessionStore()
         store.block(blocked_ctx.session_id, [definition.id])
         definition.mark_cron_fired()
 
-        self.assertTrue(definition.try_activate(blocked_ctx, ""))
+        # Blocked room cannot activate and does not record consumption.
+        self.assertTrue(
+            definition.try_activate(
+                blocked_ctx,
+                "",
+                consumed_cron_at=store.consumed_cron_for(blocked_ctx.session_id).get(definition.id),
+            )
+        )
         self.assertEqual(store.activate(blocked_ctx, [definition], allow_same_priority=True), [])
-        self.assertTrue(definition.try_activate(allowed_ctx, ""))
+
+        # First eligible room activates once and records its own cron consumption.
+        self.assertTrue(
+            definition.try_activate(
+                allowed_ctx,
+                "",
+                consumed_cron_at=store.consumed_cron_for(allowed_ctx.session_id).get(definition.id),
+            )
+        )
         self.assertEqual(store.activate(allowed_ctx, [definition], allow_same_priority=True), [definition.id])
-        self.assertFalse(definition.try_activate(later_ctx, ""))
+
+        # The same room must not re-fire within the same cron window even after deactivation.
+        store.deactivate(allowed_ctx.session_id, [definition.id])
+        self.assertFalse(
+            definition.try_activate(
+                allowed_ctx,
+                "",
+                consumed_cron_at=store.consumed_cron_for(allowed_ctx.session_id).get(definition.id),
+            )
+        )
+
+        # Another eligible room still receives this cron firing independently.
+        self.assertTrue(
+            definition.try_activate(
+                second_room_ctx,
+                "",
+                consumed_cron_at=store.consumed_cron_for(second_room_ctx.session_id).get(definition.id),
+            )
+        )
+        self.assertEqual(
+            store.activate(second_room_ctx, [definition], allow_same_priority=True),
+            [definition.id],
+        )
+
+        # A subsequent cron firing opens a fresh window for previously consumed rooms.
+        definition._cron_fired_at = time.time() + 1.0
+        self.assertTrue(
+            definition.try_activate(
+                allowed_ctx,
+                "",
+                consumed_cron_at=store.consumed_cron_for(allowed_ctx.session_id).get(definition.id),
+            )
+        )
+
+    def test_unblock_unknown_session_does_not_leak_empty_state(self) -> None:
+        store = WorldTreeSessionStore()
+        self.assertEqual(store.unblock("ghost-session", ["entry-1"]), [])
+        self.assertEqual(store._states, {})
 
     def test_reconcile_removes_deleted_runtime_and_stale_blocks(self) -> None:
         definition = make_entry()
@@ -452,6 +508,95 @@ class InterchangeAndSchedulerTests(unittest.TestCase):
     def test_standard_crontab_weekdays_are_converted_for_apscheduler(self) -> None:
         self.assertEqual(_normalise_weekday_field("0,1-5,7"), "6,0-4,6")
         self.assertEqual(_normalise_weekday_field("mon-fri/2"), "mon-fri/2")
+        self.assertEqual(_normalise_weekday_field("0-5"), "6,0-4")
+        self.assertEqual(_normalise_weekday_field("0-5/2"), "6,1,3")
+        # All wrapping weekday expressions must compile cleanly in APScheduler.
+        for expr in ("0 9 * * 0-5", "0 9 * * 0-6", "0 9 * * 5-0", "0 9 * * 0-5/2"):
+            self.assertIsNotNone(build_trigger(expr))
+
+    def test_invalid_cron_is_rejected_on_entry_validation(self) -> None:
+        for bad in ("99 * * * *", "0 25 * * *", "0 9 * * 9", "0 9 * *"):
+            with self.assertRaises(EntryValidationError):
+                make_entry(cron=bad)
+
+    def test_empty_scope_prefix_is_rejected_and_never_matches_private_chat(self) -> None:
+        for bad in ("group:", "user:", "session:", "group:   "):
+            with self.assertRaises(EntryValidationError):
+                make_entry(scope=[bad])
+        entry = make_entry(scope=["group:123"])
+        entry.scope = ["group:"]
+        private_ctx = ActivationContext(user_id="u1", group_id="", session_id="s1")
+        self.assertFalse(entry._scope_allows(private_ctx))
+
+    def test_bulk_operation_is_atomic_when_one_entry_fails_validation(self) -> None:
+        config = FakeConfig(entry_storage=[], library_revision=0, data_version=3)
+        library = WorldTreeLibrary(config)
+        library.load()
+        first = library.create({"name": "正常条目", "content": "x", "keywords": ["a"]})
+        full = library.create(
+            {
+                "name": "标签已满",
+                "content": "x",
+                "keywords": ["b"],
+                "tags": [f"t{i}" for i in range(MAX_TAGS)],
+            }
+        )
+        revision_before = library.revision
+        saves_before = config.save_calls
+        with self.assertRaises(EntryValidationError):
+            library.bulk(
+                [first.id, full.id],
+                action="add_tag",
+                value="新标签",
+                expected_revision=revision_before,
+            )
+        # First entry must remain completely untouched in memory.
+        self.assertEqual(library.get(first.id).tags, [])
+        self.assertEqual(library.revision, revision_before)
+        self.assertEqual(config.save_calls, saves_before)
+
+    def test_file_backed_storage_migrates_legacy_config_and_persists_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "library.json"
+            config = FakeConfig(
+                entry_storage=[
+                    {
+                        "id": "migrated01",
+                        "name": "旧配置条目",
+                        "content": "应自动迁移至独立文件",
+                        "keywords": ["迁移"],
+                    }
+                ],
+                library_revision=7,
+                data_version=3,
+            )
+            library = WorldTreeLibrary(config, storage_path=store_path)
+            report = library.load()
+            self.assertEqual(report["loaded"], 1)
+            self.assertTrue(store_path.is_file())
+            # Legacy config storage is cleared after migration so config JSON stays slim.
+            self.assertEqual(config["entry_storage"], [])
+            saves_after_migration = config.save_calls
+
+            created = library.create({"name": "新条目", "content": "仅写文件", "keywords": ["文件"]})
+            self.assertEqual(config.save_calls, saves_after_migration)
+
+            reloaded = WorldTreeLibrary(config, storage_path=store_path)
+            reloaded.load()
+            self.assertEqual(reloaded.revision, 8)
+            self.assertIsNotNone(reloaded.get("migrated01"))
+            self.assertIsNotNone(reloaded.get(created.id))
+
+    def test_clone_runtime_reuses_matchers_without_sharing_runtime_state(self) -> None:
+        definition = make_entry(keywords=["雾港", "re:旧码头.*"])
+        clone = definition.clone_runtime()
+        self.assertEqual(clone._matchers, definition._matchers)
+        clone.enter_session()
+        clone.consume()
+        self.assertFalse(definition.active)
+        self.assertTrue(clone.active)
+        self.assertEqual(clone._inject_count, 1)
+        self.assertEqual(definition._inject_count, 0)
 
 
 class CharacterEntryTests(unittest.TestCase):
